@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -44,6 +45,15 @@ LEGACY_AUDIT_KEYS = ["godzilla_audit_archive_v10", "godzilla_audit_archive_v9"]
 LEGACY_PORTFOLIO_KEYS = ["godzilla_active_portfolio_v10", "godzilla_active_portfolio_v9"]
 LOCAL_BACKUP_FILE = "godzilla_audit_backup.json"
 MAX_ACTIVE_TRADES = 10
+SIGNAL_COOLDOWN_SEC = {"1H": 1800.0, "4H": 7200.0}
+UNCOMMITTED_SIGNAL_TTL_SEC = {"1H": 21600.0, "4H": 172800.0}
+AUDIT_SIGNAL_TAGS = (
+    "FRAMEWORK_CLEAN_WIN",
+    "FRAMEWORK_NORMAL_LOSS",
+    "FRAMEWORK_GAP_OR_BUG",
+    "WARNING_ACCURATE",
+    "WARNING_NOISE",
+)
 
 
 class BinanceFuturesStreamManager:
@@ -100,6 +110,7 @@ class BinanceFuturesStreamManager:
             self.db_status = "LOCAL FILE ONLY (TURSO INIT ERROR)"
 
     def _save_local_backup(self):
+        temp_path = None
         try:
             data = {
                 "active_trades": self.active_trades,
@@ -109,10 +120,43 @@ class BinanceFuturesStreamManager:
                 "dino_memory": self.dino_memory[:150],
                 "saved_at": time.time(),
             }
-            with open(LOCAL_BACKUP_FILE, "w", encoding="utf-8") as f:
-                json.dump(data, f)
+            serialized = json.dumps(data, ensure_ascii=False)
+            validated = json.loads(serialized)
+            required_keys = (
+                "active_trades",
+                "audit_archive",
+                "backtest_snapshots",
+                "audit_reviews",
+                "dino_memory",
+                "saved_at",
+            )
+            if not all(key in validated for key in required_keys):
+                raise ValueError("Local backup payload missing required top-level keys")
+
+            backup_dir = os.path.dirname(os.path.abspath(LOCAL_BACKUP_FILE))
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=backup_dir,
+                prefix=".godzilla_audit_backup.",
+                suffix=".tmp",
+                delete=False,
+            ) as temp_file:
+                temp_path = temp_file.name
+                temp_file.write(serialized)
+                temp_file.flush()
+                os.fsync(temp_file.fileno())
+
+            os.replace(temp_path, LOCAL_BACKUP_FILE)
+            temp_path = None
         except Exception as exc:
             logger.error("Local backup error: %s", exc)
+        finally:
+            if temp_path:
+                try:
+                    os.unlink(temp_path)
+                except FileNotFoundError:
+                    pass
 
     def _save_portfolio_to_turso(self):
         self._save_local_backup()
@@ -158,13 +202,13 @@ class BinanceFuturesStreamManager:
             tid = item.get("trade_id") or f"{item.get('symbol')}_{item.get('committed_at')}"
             if tid not in seen_trade_ids:
                 seen_trade_ids.add(tid)
-                merged_trades.append(item)
+                merged_trades.append(self._normalize_audit_lifecycle(item))
 
         def add_audit(item: Dict[str, Any]):
             tid = item.get("trade_id") or f"{item.get('symbol')}_{item.get('committed_at')}"
             if tid not in seen_audit_ids:
                 seen_audit_ids.add(tid)
-                merged_audit.append(item)
+                merged_audit.append(self._normalize_audit_lifecycle(item))
 
         if self.db:
             try:
@@ -259,14 +303,67 @@ class BinanceFuturesStreamManager:
             )
             self._save_portfolio_to_turso()
 
-    def tag_audit_record(self, trade_id: str, audit_tag: str, audit_note: str) -> None:
+    def tag_audit_record(self, trade_id: str, audit_tag: str, audit_note: str) -> bool:
+        if audit_tag not in AUDIT_SIGNAL_TAGS:
+            raise ValueError(f"Unsupported audit tag: {audit_tag}")
+
         with self._lock:
             for arch in self.audit_archive:
                 if arch.get("trade_id") == trade_id:
                     arch["audit_tag"] = audit_tag
                     arch["audit_note"] = audit_note.strip()
-                    break
-            self._save_portfolio_to_turso()
+                    arch["audit_review_state"] = "REVIEWED"
+                    self._save_portfolio_to_turso()
+                    return True
+            return False
+
+    @staticmethod
+    def _normalize_audit_lifecycle(record: Dict[str, Any]) -> Dict[str, Any]:
+        normalized = dict(record)
+
+        if normalized.get("created_at") is None:
+            normalized["created_at"] = normalized.get("committed_at")
+        normalized.setdefault("tp1_hit_at", None)
+        normalized.setdefault("closed_at", None)
+        normalized.setdefault("expired_at", None)
+        normalized.setdefault(
+            "guardrail_state",
+            "SHORT_SQUEEZE_ALERT"
+            if "short squeeze" in str(normalized.get("squeeze_alert", "") or "").lower()
+            else "",
+        )
+        if not normalized.get("audit_tag"):
+            normalized["audit_tag"] = "PENDING_REVIEW"
+        if normalized.get("audit_note") is None:
+            normalized["audit_note"] = ""
+        if normalized.get("audit_review_state") not in ("UNREVIEWED", "REVIEWED"):
+            normalized["audit_review_state"] = (
+                "UNREVIEWED" if normalized["audit_tag"] == "PENDING_REVIEW" else "REVIEWED"
+            )
+
+        status_note = str(normalized.get("status_note", "") or "").upper()
+        source_mode = str(normalized.get("source_mode", "") or "").upper()
+
+        if normalized.get("sl_hit") or "STOP-LOSS" in status_note or "SL HIT" in status_note:
+            lifecycle_state = "STOP_LOSS_HIT"
+        elif normalized.get("tp3_hit") or "ALL TPS" in status_note:
+            lifecycle_state = "TP3_HIT"
+        elif normalized.get("tp2_hit") or "TP2 HIT" in status_note:
+            lifecycle_state = "TP2_HIT"
+        elif normalized.get("tp1_hit") or "TP1 HIT" in status_note:
+            lifecycle_state = "TP1_HIT"
+        elif "KILLED" in status_note or "CLOSED BY USER" in status_note:
+            lifecycle_state = "KILLED"
+        elif source_mode == "COMMITTED" or "COMMITTED" in status_note:
+            lifecycle_state = "COMMITTED"
+        else:
+            lifecycle_state = "ACTIVE"
+
+        existing_state = normalized.get("lifecycle_state")
+        if existing_state == "EXPIRED":
+            lifecycle_state = "EXPIRED"
+        normalized["lifecycle_state"] = lifecycle_state
+        return normalized
 
     @staticmethod
     def _signal_to_record(sig: CommittedSignal, source_mode: str = "BOT_SIGNAL") -> Dict[str, Any]:
@@ -288,10 +385,17 @@ class BinanceFuturesStreamManager:
             "alignment_status": sig.alignment_status,
             "accuracy_score": sig.accuracy_score,
             "squeeze_alert": sig.squeeze_alert,
+            "guardrail_state": "SHORT_SQUEEZE_ALERT" if "short squeeze" in str(sig.squeeze_alert or "").lower() else "",
             "audit_tag": "PENDING_REVIEW",
             "audit_note": "",
+            "audit_review_state": "UNREVIEWED",
             "source_mode": source_mode,
             "committed_at": sig.timestamp,
+            "created_at": sig.timestamp,
+            "tp1_hit_at": None,
+            "closed_at": None,
+            "expired_at": None,
+            "lifecycle_state": "ACTIVE" if source_mode == "BOT_SIGNAL" else "COMMITTED",
             "tp1_hit": False,
             "tp2_hit": False,
             "tp3_hit": False,
@@ -319,9 +423,63 @@ class BinanceFuturesStreamManager:
             return True
         return False
 
+    def _expire_uncommitted_signals(self, now_ts: float) -> bool:
+        changed = False
+        for rec in self.audit_archive:
+            if (
+                rec.get("source_mode") != "BOT_SIGNAL"
+                or rec.get("lifecycle_state") == "EXPIRED"
+                or rec.get("lifecycle_state") == "KILLED"
+                or str(rec.get("status_note", "") or "").upper().startswith("KILLED")
+                or rec.get("tp1_hit")
+                or rec.get("tp2_hit")
+                or rec.get("tp3_hit")
+                or rec.get("sl_hit")
+                or rec.get("closed_at") is not None
+                or rec.get("committed_at") is None
+            ):
+                continue
+
+            ttl = UNCOMMITTED_SIGNAL_TTL_SEC.get(str(rec.get("timeframe")), 0.0)
+            if ttl <= 0:
+                continue
+            created_at = float(rec.get("created_at") or rec.get("committed_at") or 0.0)
+            if created_at > 0 and (now_ts - created_at) >= ttl:
+                rec["lifecycle_state"] = "EXPIRED"
+                rec["status_note"] = "EXPIRED"
+                rec["expired_at"] = now_ts
+                changed = True
+        return changed
+
+    def _is_recent_same_tuple(self, sig: CommittedSignal, now_ts: float) -> bool:
+        cooldown = SIGNAL_COOLDOWN_SEC.get(sig.timeframe)
+        if cooldown is None:
+            return False
+
+        for rec in self.audit_archive:
+            if (
+                rec.get("symbol") != sig.symbol
+                or rec.get("timeframe") != sig.timeframe
+                or rec.get("direction") != sig.direction
+                or rec.get("lifecycle_state") == "EXPIRED"
+                or rec.get("tp1_hit")
+                or rec.get("tp2_hit")
+                or rec.get("tp3_hit")
+                or rec.get("sl_hit")
+                or rec.get("closed_at") is not None
+            ):
+                continue
+
+            created_at = float(rec.get("created_at") or rec.get("committed_at") or 0.0)
+            if created_at > 0 and (now_ts - created_at) < cooldown:
+                return True
+        return False
+
     def _filter_and_log_signals(self, sym: str, eng: QuantEngine, metrics: Dict[str, Any]) -> None:
         raw_signals = eng.drain_emitted_signals()
         filtered_active: List[CommittedSignal] = []
+        now_ts = time.time()
+        changed_by_expiry = self._expire_uncommitted_signals(now_ts)
 
         for tf_key in ("1H", "4H"):
             tf_list = list(eng.signals_by_tf.get(tf_key, []))
@@ -349,12 +507,14 @@ class BinanceFuturesStreamManager:
         for sig in raw_signals:
             if self._is_reversal_or_squeeze_blocked(sig, eng, metrics):
                 continue
+            if self._is_recent_same_tuple(sig, now_ts):
+                continue
             if sig.signal_id not in existing_ids:
                 rec = self._signal_to_record(sig, source_mode="BOT_SIGNAL")
                 self.audit_archive.insert(0, rec)
                 existing_ids.add(sig.signal_id)
                 added = True
-        if added:
+        if added or changed_by_expiry:
             self._save_portfolio_to_turso()
 
     def commit_trade(self, trade_payload: Dict[str, Any]) -> Tuple[bool, str]:
@@ -381,16 +541,34 @@ class BinanceFuturesStreamManager:
             trade_payload.setdefault("tp2_hit", False)
             trade_payload.setdefault("tp3_hit", False)
             trade_payload.setdefault("sl_hit", False)
+            trade_payload.setdefault("audit_tag", "PENDING_REVIEW")
+            trade_payload.setdefault("audit_note", "")
+            trade_payload.setdefault(
+                "audit_review_state",
+                "UNREVIEWED" if trade_payload.get("audit_tag") == "PENDING_REVIEW" else "REVIEWED",
+            )
+            if trade_payload.get("created_at") is None:
+                trade_payload["created_at"] = trade_payload.get("committed_at")
+            trade_payload.setdefault("tp1_hit_at", None)
+            trade_payload.setdefault("closed_at", None)
+            trade_payload.setdefault("expired_at", None)
+            trade_payload["guardrail_state"] = (
+                "SHORT_SQUEEZE_ALERT"
+                if "short squeeze" in str(trade_payload.get("squeeze_alert", "") or "").lower()
+                else ""
+            )
             trade_payload["source_mode"] = "COMMITTED"
             trade_payload["status_note"] = "COMMITTED ACTIVE"
+            trade_payload = self._normalize_audit_lifecycle(trade_payload)
 
             self.active_trades.append(trade_payload)
 
             updated_audit = False
             for idx, arch in enumerate(self.audit_archive):
                 if arch.get("trade_id") == trade_payload["trade_id"]:
-                    merged = dict(arch)
+                    merged = self._normalize_audit_lifecycle(dict(arch))
                     merged.update(trade_payload)
+                    merged = self._normalize_audit_lifecycle(merged)
                     self.audit_archive[idx] = merged
                     updated_audit = True
                     break
@@ -406,14 +584,32 @@ class BinanceFuturesStreamManager:
             for arch in self.audit_archive:
                 if arch.get("trade_id") == trade_id and not arch.get("sl_hit") and not arch.get("tp3_hit"):
                     arch["status_note"] = "KILLED / CLOSED BY USER"
+                    arch["lifecycle_state"] = "KILLED"
+                    if arch.get("closed_at") is None:
+                        arch["closed_at"] = time.time()
             self._save_portfolio_to_turso()
 
     @staticmethod
     def _step_record_against_price(
         rec: Dict[str, Any], mid_price: float, squeeze_state: str = "NORMAL", squeeze_msg: str = ""
     ) -> bool:
-        if mid_price <= 0 or rec.get("sl_hit"):
+        if rec.get("created_at") is None:
+            rec["created_at"] = rec.get("committed_at")
+        rec.setdefault("tp1_hit_at", None)
+        rec.setdefault("closed_at", None)
+        rec.setdefault("expired_at", None)
+
+        if mid_price <= 0:
             return False
+        if rec.get("sl_hit"):
+            changed = False
+            if rec.get("closed_at") is None:
+                rec["closed_at"] = time.time()
+                changed = True
+            if rec.get("lifecycle_state") != "STOP_LOSS_HIT":
+                rec["lifecycle_state"] = "STOP_LOSS_HIT"
+                changed = True
+            return changed
 
         direction = rec.get("direction", "LONG")
         sl = float(rec.get("stop_loss", 0.0))
@@ -426,13 +622,22 @@ class BinanceFuturesStreamManager:
             if rec.get("squeeze_alert") != squeeze_msg:
                 rec["squeeze_alert"] = squeeze_msg or "SHORT SQUEEZE PRESSURE ACTIVE"
                 changed = True
+            if rec.get("guardrail_state") != "SHORT_SQUEEZE_ALERT":
+                rec["guardrail_state"] = "SHORT_SQUEEZE_ALERT"
+                changed = True
         elif direction == "LONG" and squeeze_state == "LONG_SQUEEZE_RISK":
             if rec.get("squeeze_alert") != squeeze_msg:
                 rec["squeeze_alert"] = squeeze_msg or "LONG SQUEEZE PRESSURE ACTIVE"
                 changed = True
+            if rec.get("guardrail_state"):
+                rec["guardrail_state"] = ""
+                changed = True
         else:
             if rec.get("squeeze_alert"):
                 rec["squeeze_alert"] = ""
+                changed = True
+            if rec.get("guardrail_state"):
+                rec["guardrail_state"] = ""
                 changed = True
 
         sl_breached = (direction == "LONG" and sl > 0 and mid_price <= sl) or (
@@ -441,36 +646,50 @@ class BinanceFuturesStreamManager:
         if sl_breached:
             rec["sl_hit"] = True
             rec["status_note"] = "STOP-LOSS HIT"
-            rec["closed_at"] = time.time()
+            rec["lifecycle_state"] = "STOP_LOSS_HIT"
+            if rec.get("closed_at") is None:
+                rec["closed_at"] = time.time()
             return True
 
         if direction == "LONG":
             if not rec.get("tp1_hit") and tp1 > 0 and mid_price >= tp1:
                 rec["tp1_hit"] = True
                 rec["status_note"] = "TP1 HIT"
+                rec["lifecycle_state"] = "TP1_HIT"
+                if rec.get("tp1_hit_at") is None:
+                    rec["tp1_hit_at"] = time.time()
                 changed = True
             if not rec.get("tp2_hit") and tp2 > 0 and mid_price >= tp2:
                 rec["tp2_hit"] = True
                 rec["status_note"] = "TP2 HIT"
+                rec["lifecycle_state"] = "TP2_HIT"
                 changed = True
             if not rec.get("tp3_hit") and tp3 > 0 and mid_price >= tp3:
                 rec["tp3_hit"] = True
                 rec["status_note"] = "ALL TPs HIT"
-                rec["closed_at"] = time.time()
+                rec["lifecycle_state"] = "TP3_HIT"
+                if rec.get("closed_at") is None:
+                    rec["closed_at"] = time.time()
                 changed = True
         else:
             if not rec.get("tp1_hit") and tp1 > 0 and mid_price <= tp1:
                 rec["tp1_hit"] = True
                 rec["status_note"] = "TP1 HIT"
+                rec["lifecycle_state"] = "TP1_HIT"
+                if rec.get("tp1_hit_at") is None:
+                    rec["tp1_hit_at"] = time.time()
                 changed = True
             if not rec.get("tp2_hit") and tp2 > 0 and mid_price <= tp2:
                 rec["tp2_hit"] = True
                 rec["status_note"] = "TP2 HIT"
+                rec["lifecycle_state"] = "TP2_HIT"
                 changed = True
             if not rec.get("tp3_hit") and tp3 > 0 and mid_price <= tp3:
                 rec["tp3_hit"] = True
                 rec["status_note"] = "ALL TPs HIT"
-                rec["closed_at"] = time.time()
+                rec["lifecycle_state"] = "TP3_HIT"
+                if rec.get("closed_at") is None:
+                    rec["closed_at"] = time.time()
                 changed = True
 
         return changed
@@ -478,9 +697,12 @@ class BinanceFuturesStreamManager:
     def _update_active_trades_telemetry(
         self, symbol: str, mid_price: float, squeeze_state: str = "NORMAL", squeeze_msg: str = ""
     ) -> None:
+        changed = self._expire_uncommitted_signals(time.time())
+
         if mid_price <= 0:
+            if changed:
+                self._save_portfolio_to_turso()
             return
-        changed = False
 
         for t in self.active_trades:
             if t.get("symbol") == symbol:

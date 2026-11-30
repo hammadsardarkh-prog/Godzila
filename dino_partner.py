@@ -312,6 +312,10 @@ class DinoPartner:
                 "tp2": t.get("tp2"),
                 "recheck_eta": t.get("eta_tp1", ""),
                 "squeeze_alert": t.get("squeeze_alert", ""),
+                "lifecycle_state": t.get("lifecycle_state", "COMMITTED"),
+                "created_at": t.get("created_at", t.get("committed_at")),
+                "tp1_hit_at": t.get("tp1_hit_at"),
+                "closed_at": t.get("closed_at"),
             })
 
         user_context = {
@@ -350,6 +354,10 @@ class DinoPartner:
                 "total_logged": len(audit_archive),
                 "tp_hits": sum(1 for a in audit_archive if a.get("tp1_hit") or a.get("tp2_hit") or a.get("tp3_hit")),
                 "sl_hits": sum(1 for a in audit_archive if a.get("sl_hit")),
+                "lifecycle_counts": {
+                    state: sum(1 for a in audit_archive if a.get("lifecycle_state") == state)
+                    for state in ("ACTIVE", "COMMITTED", "TP1_HIT", "TP2_HIT", "TP3_HIT", "STOP_LOSS_HIT", "KILLED", "EXPIRED")
+                },
             },
         }
 

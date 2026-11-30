@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 import streamlit as st
 
 from dino_partner import DinoPartner
-from stream_manager import BinanceFuturesStreamManager
+from stream_manager import AUDIT_SIGNAL_TAGS, BinanceFuturesStreamManager
 
 st.set_page_config(
     page_title="Godzilla",
@@ -274,6 +274,12 @@ def build_audit_csv(rows: list) -> str:
         "AuditNote",
         "SqueezeAlert",
         "LoggedTS",
+        "LifecycleState",
+        "CreatedAt",
+        "TP1HitAt",
+        "ClosedAt",
+        "ExpiredAt",
+        "GuardrailState",
     ])
     for r in rows:
         writer.writerow([
@@ -290,8 +296,29 @@ def build_audit_csv(rows: list) -> str:
             r.get("audit_note", ""),
             r.get("squeeze_alert", ""),
             r.get("committed_at", 0),
+            r.get("lifecycle_state", ""),
+            r.get("created_at", r.get("committed_at", 0)),
+            r.get("tp1_hit_at", ""),
+            r.get("closed_at", ""),
+            r.get("expired_at", ""),
+            r.get("guardrail_state", ""),
         ])
     return buf.getvalue()
+
+
+def filter_audit_review_state(rows: list, review_filter: str) -> list:
+    if review_filter == "All Signals":
+        return list(rows)
+    expected_state = "UNREVIEWED" if review_filter == "Needs Review" else "REVIEWED"
+    return [
+        row
+        for row in rows
+        if row.get(
+            "audit_review_state",
+            "UNREVIEWED" if row.get("audit_tag", "PENDING_REVIEW") == "PENDING_REVIEW" else "REVIEWED",
+        )
+        == expected_state
+    ]
 
 
 def _invoke_dino_all(snap: dict, mode_label: str) -> dict:
@@ -920,11 +947,16 @@ with tab_student:
             ["All Time", "Last 24 Hours (1 Day)", "Last 7 Days (1 Week)", "Last 30 Days (1 Month)"],
             horizontal=True,
         )
+        review_filter = st.radio(
+            "Audit Review Status",
+            ["All Signals", "Needs Review", "Reviewed"],
+            horizontal=True,
+        )
 
         filtered_audit = []
         now_ts = time.time()
         for arch in audit_archive:
-            c_time = arch.get("committed_at", now_ts)
+            c_time = arch.get("created_at") or arch.get("committed_at") or now_ts
             diff = now_ts - c_time
             if audit_filter == "Last 24 Hours (1 Day)" and diff > 86400:
                 continue
@@ -933,30 +965,59 @@ with tab_student:
             if audit_filter == "Last 30 Days (1 Month)" and diff > 30 * 86400:
                 continue
             filtered_audit.append(arch)
+        filtered_audit = filter_audit_review_state(filtered_audit, review_filter)
 
-        sl_count = sum(1 for a in filtered_audit if a.get("sl_hit"))
-        tp_count = sum(1 for a in filtered_audit if a.get("tp1_hit") or a.get("tp2_hit") or a.get("tp3_hit"))
-        open_count = sum(1 for a in filtered_audit if not a.get("sl_hit") and not a.get("tp3_hit"))
+        outcome_audit = [
+            a for a in filtered_audit
+            if a.get("audit_review_state") == "REVIEWED"
+            or a.get("tp1_hit")
+            or a.get("tp2_hit")
+            or a.get("tp3_hit")
+            or a.get("sl_hit")
+        ]
+        sl_count = sum(1 for a in outcome_audit if a.get("sl_hit"))
+        tp_count = sum(1 for a in outcome_audit if a.get("tp1_hit") or a.get("tp2_hit") or a.get("tp3_hit"))
+        open_count = sum(
+            1
+            for a in filtered_audit
+            if not a.get("sl_hit")
+            and not a.get("tp3_hit")
+            and a.get("lifecycle_state") != "EXPIRED"
+        )
         decided = tp_count + sl_count
         realized_acc = (tp_count / decided * 100.0) if decided > 0 else 0.0
+        needs_review_count = len(filter_audit_review_state(filtered_audit, "Needs Review"))
 
-        s1, s2, s3, s4, s5 = st.columns(5)
+        s1, s2, s3, s4, s5, s6 = st.columns(6)
         s1.metric("Total Signals Logged", f"{len(filtered_audit)}")
         s2.metric("TP Hits (TP1+)", f"{tp_count}")
         s3.metric("SL Hits", f"{sl_count}")
         s4.metric("Still Tracking", f"{open_count}")
-        s5.metric("Audited Accuracy", f"{realized_acc:.1f}%")
+        s5.metric("Needs Review", f"{needs_review_count}")
+        s6.metric("Audited Accuracy", f"{realized_acc:.1f}%")
 
         with st.expander(f"📖 Full Automated Audit Logbook ({len(filtered_audit)} Signals)", expanded=True):
             if filtered_audit:
                 for idx, arch in enumerate(filtered_audit):
-                    c_pkt = datetime.fromtimestamp(arch.get("committed_at", time.time()) + 18000, tz=timezone.utc).strftime("%a %H:%M PKT").upper()
+                    created_ts = arch.get("created_at") or arch.get("committed_at") or time.time()
+                    c_pkt = datetime.fromtimestamp(created_ts + 18000, tz=timezone.utc).strftime("%a %H:%M PKT").upper()
+                    lifecycle_state = arch.get("lifecycle_state", "ACTIVE")
+                    tp1_hit_ts = arch.get("tp1_hit_at")
+                    closed_ts = arch.get("closed_at")
+                    guardrail_state = arch.get("guardrail_state", "")
+                    squeeze_alert = arch.get("squeeze_alert", "")
+                    tp1_pkt = datetime.fromtimestamp(tp1_hit_ts + 18000, tz=timezone.utc).strftime("%a %H:%M PKT").upper() if tp1_hit_ts else "—"
+                    closed_pkt = datetime.fromtimestamp(closed_ts + 18000, tz=timezone.utc).strftime("%a %H:%M PKT").upper() if closed_ts else "—"
                     d_col = "#34d399" if arch.get("direction") == "LONG" else "#f87171"
                     status_note = arch.get("status_note", "ACTIVE")
                     status_color = "#f87171" if "SL" in status_note or "KILLED" in status_note else "#34d399"
                     src_tag = arch.get("source_mode", "BOT_SIGNAL")
                     a_tag = arch.get("audit_tag", "PENDING_REVIEW")
                     a_note = arch.get("audit_note", "")
+                    audit_review_state = arch.get(
+                        "audit_review_state",
+                        "UNREVIEWED" if a_tag == "PENDING_REVIEW" else "REVIEWED",
+                    )
                     note_html = f" · Audit: <span style='color:#facc15;'>[{a_tag}] {a_note}</span>" if a_note or a_tag != "PENDING_REVIEW" else ""
                     st.markdown(
                         f"""
@@ -964,7 +1025,10 @@ with tab_student:
                         <strong>#{idx+1} | {arch.get('symbol')} <span style='color:#facc15;'>[{arch.get('timeframe')}]</span> <span style='color:{d_col};'>{arch.get('direction')}</span></strong>
                         — Outcome: <span style='color:{status_color};font-weight:900;'>{status_note}</span>
                         — Source: <span style='color:#38bdf8;'>{src_tag}</span>
+                        — Review: <span style='color:#facc15;'>{audit_review_state}</span>
                         — Logged: <span style='color:#facc15;'>{c_pkt}</span>{note_html}<br/>
+                        Lifecycle: <strong>{lifecycle_state}</strong> | TP1 hit: <strong>{tp1_pkt}</strong> | Closed: <strong>{closed_pkt}</strong><br/>
+                        {f"<span style='color:#f87171;font-weight:900;'>⚠️ {guardrail_state}: {squeeze_alert}</span><br/>" if guardrail_state and squeeze_alert else ""}
                         Entry: <strong>{fmt_px(arch.get('entry_price', 0))}</strong> | SL: <strong style='color:#f87171;'>{fmt_px(arch.get('stop_loss', 0))}</strong> |
                         TP1: <strong style='color:#34d399;'>{fmt_px(arch.get('tp1', 0))}</strong> |
                         TP2: <strong style='color:#34d399;'>{fmt_px(arch.get('tp2', 0))}</strong> |
@@ -1079,33 +1143,38 @@ with tab_vault:
     st.markdown("---")
     st.markdown("### 🏷️ Tag Logged Signals by Framework Behavior")
     all_audits = v_snap.get("audit_archive", [])
-    if all_audits:
-        options_map = {
-            f"{a.get('symbol')} [{a.get('timeframe')}] {a.get('direction')} @ {a.get('entry_price')} ({a.get('status_note', 'ACTIVE')})": a.get("trade_id")
-            for a in all_audits[:50]
-        }
-        chosen_label = st.selectbox("Select Logged Signal to Audit", list(options_map.keys()))
+    audit_by_id = {
+        str(a["trade_id"]): a
+        for a in all_audits
+        if a.get("trade_id") is not None
+    }
+    if audit_by_id:
+        chosen_trade_id = st.selectbox(
+            "Select Logged Signal to Audit",
+            list(audit_by_id),
+            format_func=lambda trade_id: (
+                f"{audit_by_id[trade_id].get('symbol')} "
+                f"[{audit_by_id[trade_id].get('timeframe')}] "
+                f"{audit_by_id[trade_id].get('direction')} @ "
+                f"{audit_by_id[trade_id].get('entry_price')} · "
+                f"{audit_by_id[trade_id].get('lifecycle_state', 'ACTIVE')} · "
+                f"{audit_by_id[trade_id].get('audit_review_state', 'UNREVIEWED')}"
+            ),
+        )
         t_col1, t_col2 = st.columns([1.2, 2.5])
         with t_col1:
-            sig_tag = st.selectbox(
-                "Signal Audit Tag",
-                [
-                    "FRAMEWORK_CLEAN_WIN",
-                    "FRAMEWORK_NORMAL_LOSS",
-                    "FRAMEWORK_GAP_OR_BUG",
-                    "WARNING_ACCURATE",
-                    "WARNING_NOISE",
-                ],
-            )
+            sig_tag = st.selectbox("Signal Audit Tag", AUDIT_SIGNAL_TAGS)
         with t_col2:
             sig_note = st.text_input(
                 "Audit Note for This Signal",
                 placeholder="Was this a normal loss/win within framework or a genuine framework/warning gap?",
             )
         if st.button("✅ Save Tag to Signal Record"):
-            manager.tag_audit_record(options_map[chosen_label], sig_tag, sig_note)
-            st.success("Signal audit tag saved to Turso.")
-            st.rerun()
+            if manager.tag_audit_record(chosen_trade_id, sig_tag, sig_note):
+                st.success("Signal audit tag saved to Turso.")
+                st.rerun()
+            else:
+                st.error("Signal audit record was not found; no changes were saved.")
 
     st.markdown("---")
     st.markdown("### 🦖 Saved Dino Partner Summaries & Memory History")
