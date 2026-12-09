@@ -1133,15 +1133,15 @@ with tab_scalp:
                     tp2_text = f"{'✅ ' if signal.get('tp2_hit') else ''}{fmt_px(signal.get('tp2', 0.0))}"
                     tp3_text = f"{'✅ ' if signal.get('tp3_hit') else ''}{fmt_px(signal.get('tp3', 0.0))}"
                     symbol = str(signal.get("symbol", "—"))
+                    coin = str(signal.get("coin", symbol[:-4] if symbol.endswith("USDT") else symbol))
                     timeframe = str(signal.get("timeframe", signal.get("tf", ""))).upper()
 
                     st.markdown(
                         "<div style='border:1px solid #1e3a5f;border-radius:10px;"
                         "padding:14px;background:#070e16;margin-bottom:10px;'>"
                         f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
-                        f"<strong style='color:#ffffff;font-size:16px;'>{symbol} · {timeframe} Scalp</strong>"
-                        f"<span style='color:{direction_color};border:1px solid {direction_color};"
-                        f"border-radius:999px;padding:4px 8px;font-size:11px;font-weight:900;'>{direction}</span>"
+                        f"<strong style='color:#ffffff;font-size:16px;'>{coin} · {timeframe} · "
+                        f"<span style='color:{direction_color};'>{direction}</span></strong>"
                         f"</div>"
                         f"<div style='margin-top:8px;color:{status_color};font-weight:900;'>{status} · {pkt_time}</div>"
                         f"<div style='color:#ffffff;font-weight:800;'>Entry: {fmt_px(signal.get('entry', 0.0))}</div>"
@@ -1156,13 +1156,17 @@ with tab_scalp:
             st.markdown(
                 "<div style='border:1px solid #1e3a5f;border-radius:10px;padding:18px;"
                 "background:#070e16;color:#94a3b8;font-weight:800;'>"
-                "Scanning all watchlist coins — awaiting confirmed 1M / 5M setups"
+                "Scanning all watchlist coins (1M · 5M) — awaiting confirmed setup"
                 "</div>",
                 unsafe_allow_html=True,
             )
 
         st.markdown("---")
-        closed = all_scalps.get("recent_closed", [])
+        closed = [
+            record
+            for record in all_scalps.get("recent_closed", [])
+            if str(record.get("outcome", "")).upper() != "EXPIRED"
+        ]
         if closed:
             rows = []
             for record in closed:
@@ -1172,7 +1176,12 @@ with tab_scalp:
                 ).upper() if timestamp > 0 else "—"
                 rows.append({
                     "Time": time_text,
-                    "Coin": str(record.get("symbol", "—")),
+                    "Coin": str(
+                        record.get(
+                            "coin",
+                            str(record.get("symbol", "—")).removesuffix("USDT"),
+                        )
+                    ),
                     "TF": str(record.get("timeframe", record.get("tf", "—"))).upper(),
                     "Side": str(record.get("direction", "—")),
                     "Entry": fmt_px(record.get("entry", 0.0)),

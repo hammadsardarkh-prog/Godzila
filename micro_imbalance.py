@@ -126,7 +126,9 @@ class MicroImbalanceEngine:
         closed["outcome"] = outcome
         closed["closed_at"] = now
         closed["symbol"] = symbol
+        closed["coin"] = symbol[:-4] if symbol.endswith("USDT") else symbol
         closed["tf"] = tf
+        closed["timeframe"] = tf
         closed["side"] = signal["direction"]
         self.scalp_history.append(closed)
         active = self.active_scalp_signals.setdefault(symbol, {})
@@ -162,10 +164,8 @@ class MicroImbalanceEngine:
                         self._close_scalp_signal(symbol, tf, signal, "TP3 HIT", now)
                         continue
                     if mid_price <= stop_loss:
-                        outcome = (
-                            "TP1/TP2 SECURED"
-                            if signal["tp1_hit"] or signal["tp2_hit"]
-                            else "STOPPED OUT"
+                        outcome = "TP2 SECURED" if signal["tp2_hit"] else (
+                            "TP1 SECURED" if signal["tp1_hit"] else "STOPPED OUT"
                         )
                         self._close_scalp_signal(symbol, tf, signal, outcome, now)
                         continue
@@ -179,18 +179,11 @@ class MicroImbalanceEngine:
                         self._close_scalp_signal(symbol, tf, signal, "TP3 HIT", now)
                         continue
                     if mid_price >= stop_loss:
-                        outcome = (
-                            "TP1/TP2 SECURED"
-                            if signal["tp1_hit"] or signal["tp2_hit"]
-                            else "STOPPED OUT"
+                        outcome = "TP2 SECURED" if signal["tp2_hit"] else (
+                            "TP1 SECURED" if signal["tp1_hit"] else "STOPPED OUT"
                         )
                         self._close_scalp_signal(symbol, tf, signal, outcome, now)
                         continue
-
-                expiry_seconds = 300.0 if tf == "1m" else 1200.0
-                if now - float(signal["timestamp"]) >= expiry_seconds:
-                    self._close_scalp_signal(symbol, tf, signal, "EXPIRED", now)
-                    continue
 
                 if signal["tp2_hit"]:
                     signal["status"] = "TP2 HIT"
@@ -268,6 +261,8 @@ class MicroImbalanceEngine:
 
         active[tf] = {
             "timestamp": now,
+            "symbol": symbol,
+            "coin": symbol[:-4] if symbol.endswith("USDT") else symbol,
             "direction": direction,
             "entry": entry_price,
             "entry_price": entry_price,
@@ -285,16 +280,31 @@ class MicroImbalanceEngine:
 
     def get_scalp_signals(self, symbol: str) -> dict:
         symbol = symbol.upper()
-        now = time.time()
         with self._lock:
             active = self.active_scalp_signals.setdefault(symbol, {})
+            active_by_tf = {}
+            for tf in ("1m", "5m"):
+                signal = active.get(tf)
+                if signal is not None:
+                    active_by_tf[tf] = {
+                        **dict(signal),
+                        "symbol": symbol,
+                        "coin": symbol[:-4] if symbol.endswith("USDT") else symbol,
+                        "timeframe": tf,
+                    }
             result = {
-                "1m": dict(active["1m"]) if "1m" in active else None,
-                "5m": dict(active["5m"]) if "5m" in active else None,
+                "1m": active_by_tf.get("1m"),
+                "5m": active_by_tf.get("5m"),
                 "recent_closed": [
-                    dict(record)
-                    for record in list(self.scalp_history)[-10:]
+                    {
+                        **dict(record),
+                        "symbol": symbol,
+                        "coin": symbol[:-4] if symbol.endswith("USDT") else symbol,
+                        "timeframe": record.get("timeframe", record.get("tf", "")),
+                    }
+                    for record in self.scalp_history
                     if record.get("symbol") == symbol
+                    and str(record.get("outcome", "")).upper() != "EXPIRED"
                 ][-10:],
             }
         return result
@@ -324,15 +334,28 @@ class MicroImbalanceEngine:
                 {
                     **dict(signal),
                     "symbol": symbol,
+                    "coin": symbol[:-4] if symbol.endswith("USDT") else symbol,
                     "timeframe": tf,
                 }
                 for symbol in selected_symbols
                 for tf, signal in self.active_scalp_signals.get(symbol, {}).items()
             ]
             closed_signals = [
-                {**dict(signal), "timeframe": signal.get("tf", "")}
+                {
+                    **dict(signal),
+                    "coin": (
+                        signal.get("coin")
+                        or (
+                            signal.get("symbol", "")[:-4]
+                            if signal.get("symbol", "").endswith("USDT")
+                            else signal.get("symbol", "")
+                        )
+                    ),
+                    "timeframe": signal.get("timeframe", signal.get("tf", "")),
+                }
                 for signal in self.scalp_history
                 if signal.get("symbol") in selected_symbols
+                and str(signal.get("outcome", "")).upper() != "EXPIRED"
             ]
 
         ready_count = 0

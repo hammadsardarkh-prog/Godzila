@@ -803,7 +803,32 @@ class BinanceFuturesStreamManager:
         ):
             from micro_imbalance import MicroImbalanceEngine
             self.micro_engine = MicroImbalanceEngine()
-        return self.micro_engine.get_all_scalp_signals(symbols)
+        scalp_data = self.micro_engine.get_all_scalp_signals(symbols)
+
+        def add_coin_fields(signal: dict) -> dict:
+            symbol = str(signal.get("symbol", ""))
+            signal["symbol"] = symbol
+            signal["coin"] = signal.get("coin") or (
+                symbol[:-4] if symbol.endswith("USDT") else symbol
+            )
+            signal["timeframe"] = signal.get("timeframe", signal.get("tf", ""))
+            return signal
+
+        scalp_data["active"] = sorted(
+            (add_coin_fields(signal) for signal in scalp_data.get("active", [])),
+            key=lambda signal: float(signal.get("timestamp", 0.0)),
+            reverse=True,
+        )
+        scalp_data["recent_closed"] = sorted(
+            (
+                add_coin_fields(signal)
+                for signal in scalp_data.get("recent_closed", [])
+                if str(signal.get("outcome", "")).upper() != "EXPIRED"
+            ),
+            key=lambda signal: float(signal.get("closed_at", 0.0)),
+            reverse=True,
+        )[:15]
+        return scalp_data
 
     def _run_background_loop(self) -> None:
         loop = asyncio.new_event_loop()
