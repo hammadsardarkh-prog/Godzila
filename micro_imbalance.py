@@ -213,7 +213,10 @@ class MicroImbalanceEngine:
         if tf in active:
             return
 
-        if float(profile.get("window_coverage_pct", 0.0)) < 80.0:
+        if (
+            float(profile.get("window_coverage_pct", 0.0)) < 25.0
+            or int(profile.get("sample_count", 0)) < 15
+        ):
             return
 
         cooldown_seconds = 60.0 if tf == "1m" else 300.0
@@ -223,9 +226,15 @@ class MicroImbalanceEngine:
 
         score = float(profile.get("S_T", 0.0))
         persistence = float(profile.get("Pi_T", 0.0))
-        if score >= 0.30 and persistence >= 0.50:
+        shift = float(profile.get("dI_T", 0.0))
+        mean_imbalance = float(profile.get("I_bar", 0.0))
+        if score >= 0.22 and persistence >= 0.32:
             direction = "LONG"
-        elif score <= -0.30 and persistence <= -0.50:
+        elif score <= -0.22 and persistence <= -0.32:
+            direction = "SHORT"
+        elif shift >= 0.40 and mean_imbalance > 0.05:
+            direction = "LONG"
+        elif shift <= -0.40 and mean_imbalance < -0.05:
             direction = "SHORT"
         else:
             return
