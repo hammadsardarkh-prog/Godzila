@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 import streamlit as st
 
 from dino_partner import DinoPartner
-from stream_manager import AUDIT_SIGNAL_TAGS, BinanceFuturesStreamManager
+from stream_manager import AUDIT_SIGNAL_TAGS, WATCHLIST_SYMBOLS, BinanceFuturesStreamManager
 
 st.set_page_config(
     page_title="Godzilla",
@@ -1094,79 +1094,88 @@ with tab_pro:
 with tab_scalp:
     @st.fragment(run_every=1.5 if auto_refresh else None)
     def render_scalp_signals():
-        coin = st.session_state.student_coin
-        if hasattr(manager, "get_scalp_signals"):
-            scalp_data = manager.get_scalp_signals(coin)
+        if hasattr(manager, "get_all_scalp_signals"):
+            all_scalps = manager.get_all_scalp_signals(WATCHLIST_SYMBOLS)
         else:
-            if not hasattr(manager, "micro_engine") or manager.micro_engine is None:
+            if (
+                not hasattr(manager, "micro_engine")
+                or manager.micro_engine is None
+                or not hasattr(manager.micro_engine, "get_all_scalp_signals")
+            ):
                 from micro_imbalance import MicroImbalanceEngine
                 manager.micro_engine = MicroImbalanceEngine()
-            scalp_data = manager.micro_engine.get_scalp_signals(coin)
+            all_scalps = manager.micro_engine.get_all_scalp_signals(WATCHLIST_SYMBOLS)
 
-        scalp_col_1m, scalp_col_5m = st.columns(2)
-        for column, tf, title in (
-            (scalp_col_1m, "1m", "1M Scalp Signal"),
-            (scalp_col_5m, "5m", "5M Scalp Signal"),
-        ):
-            signal = scalp_data.get(tf)
-            with column:
-                if signal is None:
+        ready_count = int(all_scalps.get("ready_count", 0))
+        total_feeds = len(WATCHLIST_SYMBOLS) * 2
+        scanner_state = "Active" if ready_count >= total_feeds else "Warming Up"
+        st.markdown(
+            f"<div style='color:#38bdf8;font-weight:900;margin-bottom:12px;'>"
+            f"Live 1M/5M Scanner {scanner_state} "
+            f"({ready_count}/{total_feeds} feeds ready)</div>",
+            unsafe_allow_html=True,
+        )
+
+        active_signals = all_scalps.get("active", [])
+        if active_signals:
+            scalp_columns = st.columns(2)
+            for index, signal in enumerate(active_signals):
+                with scalp_columns[index % 2]:
+                    direction = str(signal.get("direction", ""))
+                    direction_color = "#34d399" if direction == "LONG" else "#f87171"
+                    status = str(signal.get("status", "ACTIVE"))
+                    status_color = "#34d399" if status in ("ACTIVE", "TP1 HIT", "TP2 HIT") else "#facc15"
+                    timestamp = float(signal.get("timestamp", 0.0))
+                    pkt_time = datetime.fromtimestamp(
+                        timestamp + 18000,
+                        tz=timezone.utc,
+                    ).strftime("%a %H:%M:%S PKT").upper() if timestamp > 0 else "—"
+
+                    tp1_text = f"{'✅ ' if signal.get('tp1_hit') else ''}{fmt_px(signal.get('tp1', 0.0))}"
+                    tp2_text = f"{'✅ ' if signal.get('tp2_hit') else ''}{fmt_px(signal.get('tp2', 0.0))}"
+                    tp3_text = f"{'✅ ' if signal.get('tp3_hit') else ''}{fmt_px(signal.get('tp3', 0.0))}"
+                    symbol = str(signal.get("symbol", "—"))
+                    timeframe = str(signal.get("timeframe", signal.get("tf", ""))).upper()
+
                     st.markdown(
                         "<div style='border:1px solid #1e3a5f;border-radius:10px;"
-                        "padding:18px;background:#070e16;color:#94a3b8;font-weight:800;'>"
-                        "Scanning 1M / 5M order flow — awaiting confirmed setup"
+                        "padding:14px;background:#070e16;margin-bottom:10px;'>"
+                        f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
+                        f"<strong style='color:#ffffff;font-size:16px;'>{symbol} · {timeframe} Scalp</strong>"
+                        f"<span style='color:{direction_color};border:1px solid {direction_color};"
+                        f"border-radius:999px;padding:4px 8px;font-size:11px;font-weight:900;'>{direction}</span>"
+                        f"</div>"
+                        f"<div style='margin-top:8px;color:{status_color};font-weight:900;'>{status} · {pkt_time}</div>"
+                        f"<div style='color:#ffffff;font-weight:800;'>Entry: {fmt_px(signal.get('entry', 0.0))}</div>"
+                        f"<div style='color:#f87171;font-weight:800;'>SL: {fmt_px(signal.get('sl', 0.0))}</div>"
+                        f"<div style='color:#34d399;font-weight:800;'>TP1: {tp1_text}</div>"
+                        f"<div style='color:#34d399;font-weight:800;'>TP2: {tp2_text}</div>"
+                        f"<div style='color:#34d399;font-weight:800;'>TP3: {tp3_text}</div>"
                         "</div>",
                         unsafe_allow_html=True,
                     )
-                    continue
-
-                direction = str(signal.get("direction", ""))
-                direction_color = "#34d399" if direction == "LONG" else "#f87171"
-                status = str(signal.get("status", "ACTIVE"))
-                status_color = "#34d399" if status not in ("STOPPED OUT", "TP1/TP2 SECURED") else "#f87171"
-                timestamp = float(signal.get("timestamp", 0.0))
-                pkt_time = datetime.fromtimestamp(timestamp + 18000, tz=timezone.utc).strftime(
-                    "%a %H:%M:%S PKT"
-                ).upper() if timestamp > 0 else "—"
-
-                tp1_hit = bool(signal.get("tp1_hit", False))
-                tp2_hit = bool(signal.get("tp2_hit", False))
-                tp3_hit = bool(signal.get("tp3_hit", False))
-                tp1_text = f"{'✅ ' if tp1_hit else ''}{fmt_px(signal.get('tp1', 0.0))}"
-                tp2_text = f"{'✅ ' if tp2_hit else ''}{fmt_px(signal.get('tp2', 0.0))}"
-                tp3_text = f"{'✅ ' if tp3_hit else ''}{fmt_px(signal.get('tp3', 0.0))}"
-
-                st.markdown(
-                    "<div style='border:1px solid #1e3a5f;border-radius:10px;"
-                    "padding:14px;background:#070e16;'>"
-                    f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
-                    f"<strong style='color:#ffffff;font-size:16px;'>{title}</strong>"
-                    f"<span style='color:{direction_color};border:1px solid {direction_color};"
-                    f"border-radius:999px;padding:4px 8px;font-size:11px;font-weight:900;'>{direction}</span>"
-                    f"</div>"
-                    f"<div style='margin-top:8px;color:{status_color};font-weight:900;'>{status}</div>"
-                    f"<div style='color:#94a3b8;margin:4px 0 10px 0;font-size:12px;'>{pkt_time}</div>"
-                    f"<div style='color:#ffffff;font-weight:800;'>Entry: {fmt_px(signal.get('entry', 0.0))}</div>"
-                    f"<div style='color:#f87171;font-weight:800;'>SL: {fmt_px(signal.get('sl', 0.0))}</div>"
-                    f"<div style='color:#34d399;font-weight:800;'>TP1: {tp1_text}</div>"
-                    f"<div style='color:#34d399;font-weight:800;'>TP2: {tp2_text}</div>"
-                    f"<div style='color:#34d399;font-weight:800;'>TP3: {tp3_text}</div>"
-                    "</div>",
-                    unsafe_allow_html=True,
-                )
+        else:
+            st.markdown(
+                "<div style='border:1px solid #1e3a5f;border-radius:10px;padding:18px;"
+                "background:#070e16;color:#94a3b8;font-weight:800;'>"
+                "Scanning all watchlist coins — awaiting confirmed 1M / 5M setups"
+                "</div>",
+                unsafe_allow_html=True,
+            )
 
         st.markdown("---")
-        closed = scalp_data.get("recent_closed", [])
+        closed = all_scalps.get("recent_closed", [])
         if closed:
             rows = []
-            for record in reversed(closed):
-                timestamp = float(record.get("timestamp", record.get("closed_at", 0.0)))
+            for record in closed:
+                timestamp = float(record.get("closed_at", record.get("timestamp", 0.0)))
                 time_text = datetime.fromtimestamp(timestamp + 18000, tz=timezone.utc).strftime(
                     "%Y-%m-%d %H:%M PKT"
                 ).upper() if timestamp > 0 else "—"
                 rows.append({
                     "Time": time_text,
-                    "TF": str(record.get("tf", "—")).upper(),
+                    "Coin": str(record.get("symbol", "—")),
+                    "TF": str(record.get("timeframe", record.get("tf", "—"))).upper(),
                     "Side": str(record.get("direction", "—")),
                     "Entry": fmt_px(record.get("entry", 0.0)),
                     "SL": fmt_px(record.get("sl", 0.0)),

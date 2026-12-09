@@ -2,7 +2,7 @@ import math
 import time
 import threading
 from collections import deque
-from typing import Deque, Dict, Iterable, Sequence, Tuple
+from typing import Deque, Dict, Iterable, Optional, Sequence, Tuple
 
 
 class MicroImbalanceEngine:
@@ -228,13 +228,13 @@ class MicroImbalanceEngine:
         persistence = float(profile.get("Pi_T", 0.0))
         shift = float(profile.get("dI_T", 0.0))
         mean_imbalance = float(profile.get("I_bar", 0.0))
-        if score >= 0.22 and persistence >= 0.32:
+        if score >= 0.16 and persistence >= 0.22:
             direction = "LONG"
-        elif score <= -0.22 and persistence <= -0.32:
+        elif score <= -0.16 and persistence <= -0.22:
             direction = "SHORT"
-        elif shift >= 0.40 and mean_imbalance > 0.05:
+        elif shift >= 0.30 and mean_imbalance > 0.03:
             direction = "LONG"
-        elif shift <= -0.40 and mean_imbalance < -0.05:
+        elif shift <= -0.30 and mean_imbalance < -0.03:
             direction = "SHORT"
         else:
             return
@@ -298,6 +298,67 @@ class MicroImbalanceEngine:
                 ][-10:],
             }
         return result
+
+    def get_all_scalp_signals(
+        self,
+        symbols: Optional[Sequence[str]] = None,
+    ) -> dict:
+        now = time.time()
+        with self._lock:
+            tracked_symbols = set(self._history) | set(self.active_scalp_signals)
+            selected_symbols = (
+                {symbol.upper() for symbol in symbols}
+                if symbols is not None
+                else tracked_symbols
+            )
+            histories = {
+                symbol: list(self._history.get(symbol, ()))
+                for symbol in selected_symbols
+            }
+            active_signals = [
+                {
+                    **dict(signal),
+                    "symbol": symbol,
+                    "timeframe": tf,
+                }
+                for symbol in selected_symbols
+                for tf, signal in self.active_scalp_signals.get(symbol, {}).items()
+            ]
+            closed_signals = [
+                {**dict(signal), "timeframe": signal.get("tf", "")}
+                for signal in self.scalp_history
+                if signal.get("symbol") in selected_symbols
+            ]
+
+        ready_count = 0
+        for symbol_history in histories.values():
+            for window_seconds, theta, imbalance_index in (
+                (60.0, 0.20, 1),
+                (300.0, 0.15, 2),
+            ):
+                profile = self._profile_snapshot(
+                    symbol_history,
+                    window_seconds,
+                    theta,
+                    imbalance_index,
+                    now,
+                )
+                if (
+                    float(profile.get("window_coverage_pct", 0.0)) >= 25.0
+                    and int(profile.get("sample_count", 0)) >= 15
+                ):
+                    ready_count += 1
+
+        active_signals.sort(key=lambda signal: float(signal.get("timestamp", 0.0)), reverse=True)
+        closed_signals.sort(
+            key=lambda signal: float(signal.get("closed_at", 0.0)),
+            reverse=True,
+        )
+        return {
+            "active": active_signals,
+            "recent_closed": closed_signals[:15],
+            "ready_count": ready_count,
+        }
 
     @staticmethod
     def _duration_weighted_mean(

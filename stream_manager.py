@@ -794,6 +794,16 @@ class BinanceFuturesStreamManager:
             self.micro_engine = MicroImbalanceEngine()
         return self.micro_engine.get_scalp_signals(target_symbol)
 
+    def get_all_scalp_signals(self, symbols: Optional[List[str]] = None) -> dict:
+        if (
+            not hasattr(self, "micro_engine")
+            or self.micro_engine is None
+            or not hasattr(self.micro_engine, "get_all_scalp_signals")
+        ):
+            from micro_imbalance import MicroImbalanceEngine
+            self.micro_engine = MicroImbalanceEngine()
+        return self.micro_engine.get_all_scalp_signals(symbols)
+
     def _run_background_loop(self) -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
