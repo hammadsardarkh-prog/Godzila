@@ -325,6 +325,8 @@ class BinanceFuturesStreamManager:
         normalized.setdefault("tp1_hit_at", None)
         normalized.setdefault("closed_at", None)
         normalized.setdefault("expired_at", None)
+        normalized.setdefault("be_locked", False)
+        normalized.setdefault("audit_events", [])
         normalized.setdefault(
             "guardrail_state",
             "SHORT_SQUEEZE_ALERT"
@@ -589,6 +591,33 @@ class BinanceFuturesStreamManager:
             self._save_portfolio_to_turso()
 
     @staticmethod
+    def _lock_stop_after_tp1(rec: Dict[str, Any]) -> bool:
+        if rec.get("be_locked"):
+            return False
+
+        entry = float(rec.get("entry_price", 0.0))
+        stop_loss = float(rec.get("stop_loss", 0.0))
+        sl_distance = abs(entry - stop_loss)
+        if entry <= 0.0 or sl_distance <= 0.0:
+            return False
+
+        direction = rec.get("direction", "LONG")
+        rec["stop_loss"] = (
+            entry + 0.15 * sl_distance
+            if direction == "LONG"
+            else entry - 0.15 * sl_distance
+        )
+        rec["be_locked"] = True
+        event = "TP1 HIT — STOP LOCKED AT +0.15R BREAKEVEN"
+        audit_events = rec.get("audit_events")
+        if not isinstance(audit_events, list):
+            audit_events = []
+            rec["audit_events"] = audit_events
+        audit_events.append({"timestamp": time.time(), "event": event})
+        rec["status_note"] = event
+        return True
+
+    @staticmethod
     def _step_record_against_price(
         rec: Dict[str, Any], mid_price: float, squeeze_state: str = "NORMAL", squeeze_msg: str = ""
     ) -> bool:
@@ -611,11 +640,14 @@ class BinanceFuturesStreamManager:
             return changed
 
         direction = rec.get("direction", "LONG")
+        changed = False
+        if rec.get("tp1_hit") and not rec.get("be_locked"):
+            changed = BinanceFuturesStreamManager._lock_stop_after_tp1(rec)
+
         sl = float(rec.get("stop_loss", 0.0))
         tp1 = float(rec.get("tp1", 0.0))
         tp2 = float(rec.get("tp2", 0.0))
         tp3 = float(rec.get("tp3", 0.0))
-        changed = False
 
         if direction == "SHORT" and squeeze_state == "SHORT_SQUEEZE_RISK":
             if rec.get("squeeze_alert") != squeeze_msg:
@@ -658,6 +690,7 @@ class BinanceFuturesStreamManager:
                 if rec.get("tp1_hit_at") is None:
                     rec["tp1_hit_at"] = time.time()
                 changed = True
+                changed = BinanceFuturesStreamManager._lock_stop_after_tp1(rec) or changed
             if not rec.get("tp2_hit") and tp2 > 0 and mid_price >= tp2:
                 rec["tp2_hit"] = True
                 rec["status_note"] = "TP2 HIT"
@@ -678,6 +711,7 @@ class BinanceFuturesStreamManager:
                 if rec.get("tp1_hit_at") is None:
                     rec["tp1_hit_at"] = time.time()
                 changed = True
+                changed = BinanceFuturesStreamManager._lock_stop_after_tp1(rec) or changed
             if not rec.get("tp2_hit") and tp2 > 0 and mid_price <= tp2:
                 rec["tp2_hit"] = True
                 rec["status_note"] = "TP2 HIT"
@@ -788,6 +822,16 @@ class BinanceFuturesStreamManager:
         asyncio.set_event_loop(loop)
         loop.run_until_complete(self._supervisor())
 
+    @staticmethod
+    def _parse_okx_candle_rows(
+        rows: List[List[Any]],
+    ) -> List[Tuple[float, float, float, float]]:
+        return [
+            (float(row[2]), float(row[3]), float(row[4]), float(row[5]))
+            for row in reversed(rows)
+            if len(row) >= 6
+        ]
+
     async def _supervisor(self) -> None:
         async def seed_and_htf_loop():
             async with aiohttp.ClientSession() as session:
@@ -805,10 +849,7 @@ class BinanceFuturesStreamManager:
                                     if resp.status == 200:
                                         payload = await resp.json()
                                         rows = payload.get("data", [])
-                                        ohlcv = [
-                                            (float(r[1]), float(r[2]), float(r[3]), float(r[4]))
-                                            for r in reversed(rows)
-                                        ]
+                                        ohlcv = self._parse_okx_candle_rows(rows)
                                         with self._lock:
                                             self.engines[sym].update_timeframe_structure(bar_tf, ohlcv)
                             except Exception:
