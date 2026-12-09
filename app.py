@@ -1095,7 +1095,13 @@ with tab_scalp:
     @st.fragment(run_every=1.5 if auto_refresh else None)
     def render_scalp_signals():
         coin = st.session_state.student_coin
-        scalp_data = manager.get_scalp_signals(coin)
+        if hasattr(manager, "get_scalp_signals"):
+            scalp_data = manager.get_scalp_signals(coin)
+        else:
+            if not hasattr(manager, "micro_engine") or manager.micro_engine is None:
+                from micro_imbalance import MicroImbalanceEngine
+                manager.micro_engine = MicroImbalanceEngine()
+            scalp_data = manager.micro_engine.get_scalp_signals(coin)
 
         scalp_col_1m, scalp_col_5m = st.columns(2)
         for column, tf, title in (

@@ -788,7 +788,10 @@ class BinanceFuturesStreamManager:
     def get_micro_snapshot(self, target_symbol: str) -> Dict[str, Any]:
         return self.micro_engine.get_micro_snapshot(target_symbol)
 
-    def get_scalp_signals(self, target_symbol: str) -> Dict[str, Any]:
+    def get_scalp_signals(self, target_symbol: str) -> dict:
+        if not hasattr(self, "micro_engine") or self.micro_engine is None:
+            from micro_imbalance import MicroImbalanceEngine
+            self.micro_engine = MicroImbalanceEngine()
         return self.micro_engine.get_scalp_signals(target_symbol)
 
     def _run_background_loop(self) -> None:
@@ -869,6 +872,8 @@ class BinanceFuturesStreamManager:
                                                 try:
                                                     now_ts = time.time()
                                                     mid_price = metrics["mid_price"]
+                                                    if not hasattr(self, "micro_engine") or self.micro_engine is None:
+                                                        self.micro_engine = MicroImbalanceEngine()
                                                     self.micro_engine.on_depth_update(
                                                         sym,
                                                         bids,
@@ -948,6 +953,8 @@ class BinanceFuturesStreamManager:
                                     try:
                                         now_ts = time.time()
                                         mid_price = metrics["mid_price"]
+                                        if not hasattr(self, "micro_engine") or self.micro_engine is None:
+                                            self.micro_engine = MicroImbalanceEngine()
                                         self.micro_engine.on_depth_update(
                                             sym,
                                             bids,
