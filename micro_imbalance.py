@@ -306,6 +306,11 @@ class MicroImbalanceEngine:
         now = time.time()
         with self._lock:
             tracked_symbols = set(self._history) | set(self.active_scalp_signals)
+            tracked_symbols.update(
+                signal.get("symbol", "")
+                for signal in self.scalp_history
+                if signal.get("symbol")
+            )
             selected_symbols = (
                 {symbol.upper() for symbol in symbols}
                 if symbols is not None

@@ -1108,11 +1108,9 @@ with tab_scalp:
 
         ready_count = int(all_scalps.get("ready_count", 0))
         total_feeds = len(WATCHLIST_SYMBOLS) * 2
-        scanner_state = "Active" if ready_count >= total_feeds else "Warming Up"
         st.markdown(
             f"<div style='color:#38bdf8;font-weight:900;margin-bottom:12px;'>"
-            f"Live 1M/5M Scanner {scanner_state} "
-            f"({ready_count}/{total_feeds} feeds ready)</div>",
+            f"1M/5M Scanner: {ready_count}/{total_feeds} streams active</div>",
             unsafe_allow_html=True,
         )
 
