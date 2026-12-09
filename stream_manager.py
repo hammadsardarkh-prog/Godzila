@@ -12,7 +12,6 @@ import streamlit as st
 import websockets
 from libsql_client import create_client_sync
 from quant_engine import CommittedSignal, QuantEngine
-from micro_imbalance import MicroImbalanceEngine
 
 logger = logging.getLogger("StreamManager")
 
@@ -64,12 +63,10 @@ class BinanceFuturesStreamManager:
     def __init__(self, active_symbol: str = "BTCUSDT"):
         self.active_symbol = active_symbol.upper()
         self.engines: Dict[str, QuantEngine] = {sym: QuantEngine() for sym in WATCHLIST_SYMBOLS}
-        self.micro_engine = MicroImbalanceEngine()
         self._lock = threading.Lock()
         self._latest_states: Dict[str, Dict[str, Any]] = {sym: {} for sym in WATCHLIST_SYMBOLS}
         self._connection_status: str = "INITIALIZING"
         self._msg_count: int = 0
-        self._ws_healthy_ts: float = 0.0
 
         self.scanner_active: bool = True
         self.account_balance: float = 25000.0
@@ -786,100 +783,10 @@ class BinanceFuturesStreamManager:
                 "msg_count": self._msg_count,
             }
 
-    def get_micro_snapshot(self, target_symbol: str) -> Dict[str, Any]:
-        return self.micro_engine.get_micro_snapshot(target_symbol)
-
-    def get_scalp_signals(self, target_symbol: str) -> dict:
-        if not hasattr(self, "micro_engine") or self.micro_engine is None:
-            from micro_imbalance import MicroImbalanceEngine
-            self.micro_engine = MicroImbalanceEngine()
-        return self.micro_engine.get_scalp_signals(target_symbol)
-
-    def get_all_scalp_signals(self, symbols: Optional[List[str]] = None) -> dict:
-        if (
-            not hasattr(self, "micro_engine")
-            or self.micro_engine is None
-            or not hasattr(self.micro_engine, "get_all_scalp_signals")
-        ):
-            from micro_imbalance import MicroImbalanceEngine
-            self.micro_engine = MicroImbalanceEngine()
-        scalp_data = self.micro_engine.get_all_scalp_signals(symbols)
-
-        def add_coin_fields(signal: dict) -> dict:
-            symbol = str(signal.get("symbol", ""))
-            signal["symbol"] = symbol
-            signal["coin"] = signal.get("coin") or (
-                symbol[:-4] if symbol.endswith("USDT") else symbol
-            )
-            signal["timeframe"] = signal.get("timeframe", signal.get("tf", ""))
-            return signal
-
-        scalp_data["active"] = sorted(
-            (add_coin_fields(signal) for signal in scalp_data.get("active", [])),
-            key=lambda signal: float(signal.get("timestamp", 0.0)),
-            reverse=True,
-        )
-        scalp_data["recent_closed"] = sorted(
-            (
-                add_coin_fields(signal)
-                for signal in scalp_data.get("recent_closed", [])
-                if str(signal.get("outcome", "")).upper() != "EXPIRED"
-            ),
-            key=lambda signal: float(signal.get("closed_at", 0.0)),
-            reverse=True,
-        )[:15]
-        return scalp_data
-
     def _run_background_loop(self) -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         loop.run_until_complete(self._supervisor())
-
-    async def _fast_micro_depth_loop(self) -> None:
-        async def poll_symbol(session: aiohttp.ClientSession, symbol: str) -> None:
-            try:
-                async with session.get(
-                    self.OKX_REST_BOOKS,
-                    params={"instId": OKX_MAP[symbol], "sz": "5"},
-                    timeout=aiohttp.ClientTimeout(total=4.0),
-                ) as response:
-                    response.raise_for_status()
-                    payload = await response.json()
-                book = payload.get("data", [{}])[0]
-                bids = [
-                    (float(level[0]), float(level[1]))
-                    for level in book.get("bids", [])
-                    if float(level[1]) > 0
-                ]
-                asks = [
-                    (float(level[0]), float(level[1]))
-                    for level in book.get("asks", [])
-                    if float(level[1]) > 0
-                ]
-                if not bids or not asks:
-                    return
-
-                if not hasattr(self, "micro_engine") or self.micro_engine is None:
-                    self.micro_engine = MicroImbalanceEngine()
-                now_ts = time.time()
-                mid_price = (bids[0][0] + asks[0][0]) / 2.0
-                self.micro_engine.on_depth_update(
-                    symbol,
-                    bids,
-                    asks,
-                    mid_price,
-                    now_ts,
-                )
-            except Exception as exc:
-                logger.warning("Fast micro depth poll failed for %s: %s", symbol, exc)
-
-        async with aiohttp.ClientSession() as session:
-            while not self._stop_event.is_set():
-                if time.time() - getattr(self, "_ws_healthy_ts", 0.0) > 6.0:
-                    await asyncio.gather(
-                        *(poll_symbol(session, symbol) for symbol in WATCHLIST_SYMBOLS)
-                    )
-                await asyncio.sleep(3.0)
 
     async def _supervisor(self) -> None:
         async def seed_and_htf_loop():
@@ -951,20 +858,6 @@ class BinanceFuturesStreamManager:
                                             if metrics:
                                                 self._filter_and_log_signals(sym, eng, metrics)
                                                 self._latest_states[sym] = metrics
-                                                try:
-                                                    now_ts = time.time()
-                                                    mid_price = metrics["mid_price"]
-                                                    if not hasattr(self, "micro_engine") or self.micro_engine is None:
-                                                        self.micro_engine = MicroImbalanceEngine()
-                                                    self.micro_engine.on_depth_update(
-                                                        sym,
-                                                        bids,
-                                                        asks,
-                                                        mid_price,
-                                                        now_ts,
-                                                    )
-                                                except Exception:
-                                                    pass
                                                 self._update_active_trades_telemetry(
                                                     sym,
                                                     metrics["mid_price"],
@@ -1022,8 +915,6 @@ class BinanceFuturesStreamManager:
                             continue
 
                         with self._lock:
-                            if channel in ("books5", "trades"):
-                                self._ws_healthy_ts = time.time()
                             self._msg_count += 1
                             eng = self.engines[sym]
                             if channel == "trades":
@@ -1053,20 +944,6 @@ class BinanceFuturesStreamManager:
                                     if metrics:
                                         self._filter_and_log_signals(sym, eng, metrics)
                                         self._latest_states[sym] = metrics
-                                        try:
-                                            now_ts = time.time()
-                                            mid_price = metrics["mid_price"]
-                                            if not hasattr(self, "micro_engine") or self.micro_engine is None:
-                                                self.micro_engine = MicroImbalanceEngine()
-                                            self.micro_engine.on_depth_update(
-                                                sym,
-                                                bids,
-                                                asks,
-                                                mid_price,
-                                                now_ts,
-                                            )
-                                        except Exception:
-                                            pass
                                         self._update_active_trades_telemetry(
                                             sym,
                                             metrics["mid_price"],
@@ -1091,11 +968,7 @@ class BinanceFuturesStreamManager:
                     logger.error("OKX WS error (%s), retrying in 2s...", exc)
                     await asyncio.sleep(2.0)
 
-        await asyncio.gather(
-            seed_and_htf_loop(),
-            ws_loop(),
-            self._fast_micro_depth_loop(),
-        )
+        await asyncio.gather(seed_and_htf_loop(), ws_loop())
 
     def shutdown(self):
         self._stop_event.set()
